@@ -1,27 +1,89 @@
 
-import chromadb
+import os
+import math
 from pathlib import Path
 
-
-# ==========================================
-# 1. INITIALISE CHROMADB
-# ==========================================
-
-BASE_DIR = Path(__file__).resolve().parent.parent.parent
-VECTOR_DB_PATH = BASE_DIR / "storage" / "vector_db"
-
-client = chromadb.PersistentClient(
-    path=str(VECTOR_DB_PATH)
-)
-
-collection = client.get_or_create_collection(
-    name="knowflow_knowledge",
-    metadata={"hnsw:space": "cosine"}
-)
+from app.database import engine
 
 
 # ==========================================
-# 2. STORE DOCUMENT CHUNKS
+# 1. SELECT VECTOR DATABASE
+# ==========================================
+
+VECTOR_STORE_BACKEND = os.getenv(
+    "VECTOR_STORE_BACKEND",
+    "chroma"
+).lower()
+
+COLLECTION = None
+
+if VECTOR_STORE_BACKEND == "chroma":
+
+    import chromadb
+
+    BASE_DIR = Path(__file__).resolve().parent.parent.parent
+    VECTOR_DB_PATH = BASE_DIR / "storage" / "vector_db"
+
+    client = chromadb.PersistentClient(
+        path=str(VECTOR_DB_PATH)
+    )
+
+    COLLECTION = client.get_or_create_collection(
+        name="knowflow_knowledge",
+        metadata={"hnsw:space": "cosine"}
+    )
+
+elif VECTOR_STORE_BACKEND == "supabase":
+    # Cloud mode uses PostgreSQL and pgvector.
+    pass
+
+else:
+    raise ValueError(
+        f"Unsupported vector store backend: {VECTOR_STORE_BACKEND}"
+    )
+
+
+# ==========================================
+# 2. SHARED HELPERS
+# ==========================================
+
+def _empty_results():
+    return {
+        "documents": [[]],
+        "metadatas": [[]],
+        "distances": [[]]
+    }
+
+
+def _validate_embedding(embedding):
+    if (
+        not isinstance(embedding, (list, tuple))
+        or len(embedding) != 384
+    ):
+        raise ValueError(
+            "Every embedding must contain exactly 384 dimensions."
+        )
+
+    if any(
+        not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        for value in embedding
+    ):
+        raise ValueError(
+            "Embedding contains invalid numeric values."
+        )
+
+
+def _serialize_embedding(embedding):
+    _validate_embedding(embedding)
+
+    return "[" + ",".join(
+        str(float(value)) for value in embedding
+    ) + "]"
+
+
+# ==========================================
+# 3. STORE DOCUMENT CHUNKS
 # ==========================================
 
 def store_chunks(chunks, embeddings, metadata):
@@ -34,11 +96,86 @@ def store_chunks(chunks, embeddings, metadata):
     if not chunks:
         return 0
 
-    ids = []
-    documents = []
-    metadatas = []
+    if VECTOR_STORE_BACKEND == "chroma":
 
-    for chunk, chunk_embedding in zip(chunks, embeddings):
+        ids = []
+        documents = []
+        metadatas = []
+
+        for chunk in chunks:
+
+            chunk_id = (
+                f"doc_{metadata['document_id']}"
+                f"_version_{metadata['version_id']}"
+                f"_chunk_{chunk['chunk_index']}"
+            )
+
+            ids.append(chunk_id)
+            documents.append(chunk["content"])
+
+            metadatas.append({
+                **metadata,
+                "chunk_index": chunk["chunk_index"],
+                "page_number": chunk["page_number"] or 0
+            })
+
+        COLLECTION.upsert(
+            ids=ids,
+            documents=documents,
+            embeddings=embeddings,
+            metadatas=metadatas
+        )
+
+        return len(ids)
+
+    # Supabase pgvector storage
+
+    from sqlalchemy import text
+
+    insert_query = text("""
+        INSERT INTO knowledge_chunks (
+            id,
+            document_id,
+            version_id,
+            version_number,
+            title,
+            department,
+            status,
+            chunk_index,
+            page_number,
+            content,
+            embedding
+        )
+        VALUES (
+            :id,
+            :document_id,
+            :version_id,
+            :version_number,
+            :title,
+            :department,
+            :status,
+            :chunk_index,
+            :page_number,
+            :content,
+            CAST(:embedding AS vector)
+        )
+        ON CONFLICT (id)
+        DO UPDATE SET
+            document_id = EXCLUDED.document_id,
+            version_id = EXCLUDED.version_id,
+            version_number = EXCLUDED.version_number,
+            title = EXCLUDED.title,
+            department = EXCLUDED.department,
+            status = EXCLUDED.status,
+            chunk_index = EXCLUDED.chunk_index,
+            page_number = EXCLUDED.page_number,
+            content = EXCLUDED.content,
+            embedding = EXCLUDED.embedding
+    """)
+
+    rows = []
+
+    for chunk, embedding in zip(chunks, embeddings):
 
         chunk_id = (
             f"doc_{metadata['document_id']}"
@@ -46,27 +183,28 @@ def store_chunks(chunks, embeddings, metadata):
             f"_chunk_{chunk['chunk_index']}"
         )
 
-        ids.append(chunk_id)
-        documents.append(chunk["content"])
-
-        metadatas.append({
-            **metadata,
+        rows.append({
+            "id": chunk_id,
+            "document_id": metadata["document_id"],
+            "version_id": metadata["version_id"],
+            "version_number": metadata["version_number"],
+            "title": metadata["title"],
+            "department": metadata["department"],
+            "status": metadata["status"],
             "chunk_index": chunk["chunk_index"],
-            "page_number": chunk["page_number"] or 0
+            "page_number": chunk["page_number"] or 0,
+            "content": chunk["content"],
+            "embedding": _serialize_embedding(embedding)
         })
 
-    collection.upsert(
-        ids=ids,
-        documents=documents,
-        embeddings=embeddings,
-        metadatas=metadatas
-    )
+    with engine.begin() as connection:
+        connection.execute(insert_query, rows)
 
-    return len(ids)
+    return len(rows)
 
 
 # ==========================================
-# 3. SEARCH LATEST APPROVED VERSIONS
+# 4. SEARCH LATEST APPROVED VERSIONS
 # ==========================================
 
 def search_chunks(
@@ -78,160 +216,324 @@ def search_chunks(
     if archived_document_ids is None:
         archived_document_ids = []
 
-    archived_document_ids = set(
-        archived_document_ids
-    )
+    if limit <= 0:
+        return _empty_results()
 
-    # Retrieve approved records
-    approved_records = collection.get(
-        where={"status": "approved"},
-        include=["metadatas"]
-    )
+    if VECTOR_STORE_BACKEND == "chroma":
 
-    if not approved_records["ids"]:
-        return {
-            "documents": [[]],
-            "metadatas": [[]],
-            "distances": [[]]
-        }
+        archived_document_ids = set(
+            archived_document_ids
+        )
 
-    # Identify latest approved version per document
-    latest_versions = {}
+        approved_records = COLLECTION.get(
+            where={"status": "approved"},
+            include=["metadatas"]
+        )
 
-    for metadata in approved_records["metadatas"]:
+        if not approved_records["ids"]:
+            return _empty_results()
 
-        document_id = metadata["document_id"]
+        latest_versions = {}
 
-        if document_id in archived_document_ids:
-            continue
+        for metadata in approved_records["metadatas"]:
 
-        version_number = int(metadata["version_number"])
+            document_id = metadata["document_id"]
 
-        if (
-            document_id not in latest_versions
-            or version_number > latest_versions[document_id]
+            if document_id in archived_document_ids:
+                continue
+
+            version_number = int(metadata["version_number"])
+
+            if (
+                document_id not in latest_versions
+                or version_number > latest_versions[document_id]
+            ):
+                latest_versions[document_id] = version_number
+
+        if not latest_versions:
+            return _empty_results()
+
+        results = COLLECTION.query(
+            query_embeddings=[query_embedding],
+            n_results=len(approved_records["ids"]),
+            where={"status": "approved"},
+            include=[
+                "documents",
+                "metadatas",
+                "distances"
+            ]
+        )
+
+        filtered_results = []
+
+        for document, metadata, distance in zip(
+            results["documents"][0],
+            results["metadatas"][0],
+            results["distances"][0]
         ):
-            latest_versions[document_id] = version_number
 
-    if not latest_versions:
+            document_id = metadata["document_id"]
+            version_number = int(metadata["version_number"])
+
+            if document_id in archived_document_ids:
+                continue
+
+            if version_number == latest_versions.get(document_id):
+                filtered_results.append((
+                    document,
+                    metadata,
+                    distance
+                ))
+
+        filtered_results.sort(
+            key=lambda item: item[2]
+        )
+
+        filtered_results = filtered_results[:limit]
+
         return {
-            "documents": [[]],
-            "metadatas": [[]],
-            "distances": [[]]
+            "documents": [
+                [item[0] for item in filtered_results]
+            ],
+            "metadatas": [
+                [item[1] for item in filtered_results]
+            ],
+            "distances": [
+                [item[2] for item in filtered_results]
+            ]
         }
 
-    # Retrieve approved chunks
-    results = collection.query(
-        query_embeddings=[query_embedding],
-        n_results=len(approved_records["ids"]),
-        where={"status": "approved"},
-        include=[
-            "documents",
-            "metadatas",
-            "distances"
-        ]
+    # Supabase pgvector search
+
+    from sqlalchemy import text, bindparam
+
+    _validate_embedding(query_embedding)
+
+    search_query = text("""
+        WITH latest_approved AS (
+            SELECT
+                document_id,
+                MAX(version_number) AS latest_version
+            FROM document_versions
+            WHERE status = 'approved'
+            GROUP BY document_id
+        )
+
+        SELECT
+            kc.content,
+            kc.document_id,
+            kc.version_id,
+            kc.version_number,
+            kc.title,
+            kc.department,
+            kc.status,
+            kc.chunk_index,
+            kc.page_number,
+            kc.embedding <=> CAST(:query_embedding AS vector)
+                AS distance
+
+        FROM knowledge_chunks kc
+
+        INNER JOIN documents d
+            ON d.id = kc.document_id
+
+        INNER JOIN latest_approved la
+            ON la.document_id = kc.document_id
+            AND la.latest_version = kc.version_number
+
+        INNER JOIN document_versions dv
+            ON dv.id = kc.version_id
+            AND dv.document_id = kc.document_id
+            AND dv.status = 'approved'
+
+        WHERE
+            kc.status = 'approved'
+            AND d.is_archived = FALSE
+            AND kc.document_id NOT IN :archived_ids
+
+        ORDER BY distance ASC
+
+        LIMIT :limit
+    """).bindparams(
+        bindparam("archived_ids", expanding=True)
     )
 
-    filtered_results = []
+    with engine.connect() as connection:
 
-    # Exclude archived documents and older versions
-    for document, metadata, distance in zip(
-        results["documents"][0],
-        results["metadatas"][0],
-        results["distances"][0]
-    ):
+        rows = connection.execute(
+            search_query,
+            {
+                "query_embedding": _serialize_embedding(
+                    query_embedding
+                ),
+                "archived_ids": list(archived_document_ids),
+                "limit": limit
+            }
+        ).mappings().all()
 
-        document_id = metadata["document_id"]
-        version_number = int(metadata["version_number"])
+    if not rows:
+        return _empty_results()
 
-        if document_id in archived_document_ids:
-            continue
+    documents = []
+    metadatas = []
+    distances = []
 
-        if version_number == latest_versions.get(document_id):
+    for row in rows:
 
-            filtered_results.append((
-                document,
-                metadata,
-                distance
-            ))
+        documents.append(row["content"])
 
-    # Sort by relevance
-    filtered_results.sort(
-        key=lambda item: item[2]
-    )
+        metadatas.append({
+            "document_id": row["document_id"],
+            "version_id": row["version_id"],
+            "version_number": row["version_number"],
+            "title": row["title"],
+            "department": row["department"],
+            "status": row["status"],
+            "chunk_index": row["chunk_index"],
+            "page_number": row["page_number"]
+        })
 
-    filtered_results = filtered_results[:limit]
+        distances.append(float(row["distance"]))
 
     return {
-        "documents": [
-            [item[0] for item in filtered_results]
-        ],
-        "metadatas": [
-            [item[1] for item in filtered_results]
-        ],
-        "distances": [
-            [item[2] for item in filtered_results]
-        ]
+        "documents": [documents],
+        "metadatas": [metadatas],
+        "distances": [distances]
     }
 
 
 # ==========================================
-# 4. DELETE PREVIOUS VERSIONS
+# 5. DELETE PREVIOUS VERSIONS
 # ==========================================
 
 def delete_other_versions(document_id, keep_version_id):
 
-    collection.delete(
-        where={
-            "$and": [
-                {"document_id": document_id},
-                {"version_id": {"$ne": keep_version_id}}
-            ]
-        }
-    )
+    if VECTOR_STORE_BACKEND == "chroma":
+
+        COLLECTION.delete(
+            where={
+                "$and": [
+                    {"document_id": document_id},
+                    {"version_id": {"$ne": keep_version_id}}
+                ]
+            }
+        )
+
+        return
+
+    from sqlalchemy import text
+
+    with engine.begin() as connection:
+
+        connection.execute(
+            text("""
+                DELETE FROM knowledge_chunks
+                WHERE document_id = :document_id
+                  AND version_id <> :keep_version_id
+            """),
+            {
+                "document_id": document_id,
+                "keep_version_id": keep_version_id
+            }
+        )
 
 
 # ==========================================
-# 5. INSPECT KNOWLEDGE BASE
+# 6. INSPECT KNOWLEDGE BASE
 # ==========================================
 
 def check_collection():
 
-    print(
-        "Total indexed chunks:",
-        collection.count()
-    )
+    if VECTOR_STORE_BACKEND == "chroma":
 
-    results = collection.get(
-        include=[
-            "documents",
-            "metadatas"
-        ]
-    )
+        print(
+            "Total indexed chunks:",
+            COLLECTION.count()
+        )
 
-    for metadata, document in zip(
-        results["metadatas"],
-        results["documents"]
-    ):
+        results = COLLECTION.get(
+            include=[
+                "documents",
+                "metadatas"
+            ]
+        )
 
-        print("\nMetadata:", metadata)
-        print("Content:", document[:200])
+        for metadata, document in zip(
+            results["metadatas"],
+            results["documents"]
+        ):
+
+            print("\nMetadata:", metadata)
+            print("Content:", document[:200])
+
+        return
+
+    from sqlalchemy import text
+
+    with engine.connect() as connection:
+
+        count = connection.execute(
+            text("SELECT COUNT(*) FROM knowledge_chunks")
+        ).scalar()
+
+        print("Total indexed chunks:", count)
+
+        results = connection.execute(
+            text("""
+                SELECT *
+                FROM knowledge_chunks
+                ORDER BY created_at DESC
+                LIMIT 20
+            """)
+        ).mappings().all()
+
+        for row in results:
+
+            print("\nMetadata:", {
+                "document_id": row["document_id"],
+                "version_id": row["version_id"],
+                "version_number": row["version_number"],
+                "title": row["title"],
+                "department": row["department"],
+                "status": row["status"],
+                "chunk_index": row["chunk_index"],
+                "page_number": row["page_number"]
+            })
+
+            print("Content:", row["content"][:200])
+
+
 # ==========================================
-# 6. DELETE ALL CHUNKS FOR A DOCUMENT
+# 7. DELETE ALL CHUNKS FOR A DOCUMENT
 # ==========================================
 
 def delete_document_chunks(document_id):
 
-    existing_chunks = collection.get(
-        where={"document_id": document_id},
-        include=["metadatas"]
-    )
+    if VECTOR_STORE_BACKEND == "chroma":
 
-    deleted_count = len(existing_chunks["ids"])
+        existing_chunks = COLLECTION.get(
+            where={"document_id": document_id},
+            include=["metadatas"]
+        )
 
-    if deleted_count > 0:
-        collection.delete(
+        deleted_count = len(existing_chunks["ids"])
+
+        COLLECTION.delete(
             where={"document_id": document_id}
         )
 
-    return deleted_count
+        return deleted_count
+
+    from sqlalchemy import text
+
+    with engine.begin() as connection:
+
+        result = connection.execute(
+            text("""
+                DELETE FROM knowledge_chunks
+                WHERE document_id = :document_id
+            """),
+            {"document_id": document_id}
+        )
+
+        return result.rowcount

@@ -1,4 +1,4 @@
-from pathlib import Path
+from app.services.storage_service import delete_pdf
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
@@ -12,10 +12,6 @@ router = APIRouter(
     prefix="/documents",
     tags=["Document Archive"]
 )
-
-BASE_DIR = Path(__file__).resolve().parents[2]
-UPLOAD_DIR = (BASE_DIR / "storage" / "uploads").resolve()
-
 
 @router.patch("/{document_id}/archive")
 def archive_document(
@@ -87,6 +83,7 @@ def restore_document(
 # PERMANENT DOCUMENT DELETION
 # ==========================================
 
+
 @router.delete("/{document_id}/permanent")
 def permanently_delete_document(
     document_id: int,
@@ -121,7 +118,7 @@ def permanently_delete_document(
         if version.file_path
     ]
 
-    # Delete the document's ChromaDB embeddings.
+    # Delete the document's vector embeddings.
     try:
         deleted_chunks = delete_document_chunks(document_id)
     except Exception as error:
@@ -131,7 +128,6 @@ def permanently_delete_document(
         )
 
     # Delete the document and its versions.
-    # The SQLAlchemy relationship cascade handles the versions.
     db.delete(document)
 
     try:
@@ -143,27 +139,16 @@ def permanently_delete_document(
             detail="Database deletion failed."
         )
 
-    # Delete uploaded PDFs, restricted to the uploads directory.
+    # Delete PDF files through the configured storage backend.
     deleted_files = 0
+    failed_file_deletions = 0
 
     for stored_path in file_paths:
         try:
-            path = Path(stored_path)
-
-            if not path.is_absolute():
-                path = BASE_DIR / path
-
-            path = path.resolve()
-
-            if (
-                path.is_relative_to(UPLOAD_DIR)
-                and path.is_file()
-            ):
-                path.unlink()
+            if delete_pdf(stored_path):
                 deleted_files += 1
-
-        except OSError:
-            continue
+        except Exception:
+            failed_file_deletions += 1
 
     return {
         "success": True,
@@ -171,5 +156,7 @@ def permanently_delete_document(
         "document_id": document_id,
         "deleted_versions": len(versions),
         "deleted_vector_chunks": deleted_chunks,
-        "deleted_files": deleted_files
+        "deleted_files": deleted_files,
+        "failed_file_deletions": failed_file_deletions
     }
+

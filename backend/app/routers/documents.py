@@ -14,7 +14,7 @@ from fastapi import (
     HTTPException,
     UploadFile
 )
-from fastapi.responses import FileResponse
+from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -32,6 +32,7 @@ from app.services.version_manager import (
 )
 
 from app.services.change_detector import detect_changes
+from app.services.storage_service import save_pdf,read_pdf, delete_pdf
 
 router = APIRouter(
     prefix="/documents",
@@ -131,26 +132,30 @@ async def upload_document(
 
     # 5. Generate a unique storage filename
     stored_filename = f"{uuid.uuid4()}.pdf"
-    file_path = STORAGE_DIR / stored_filename
+    saved_file_path = None
 
     try:
-        # 6. Save the PDF
-        file_path.write_bytes(file_content)
+        # 6. Save the PDF using the configured storage backend
+        saved_file_path = save_pdf(
+            file_content,
+            stored_filename
+        )
 
-        # 7. Extract text
-        extraction = extract_pdf_text(str(file_path))
+        # 7. Extract text directly from PDF bytes
+        extraction = extract_pdf_text(file_content)
 
         if not extraction["success"]:
             raise HTTPException(
                 status_code=422,
                 detail=extraction["message"]
-    )
+            )
+
         # 7.1 Compare against the latest approved version
         if previous_approved_version:
             change_report = detect_changes(
-            previous_approved_version.extracted_text,
-        extraction["full_text"]
-    )
+                previous_approved_version.extracted_text,
+                extraction["full_text"]
+            )
         else:
             change_report = {
                 "summary": {
@@ -158,25 +163,30 @@ async def upload_document(
                     "added": 0,
                     "removed": 0,
                     "modified": 0
-        },
-        "changes": []
-    }
+                },
+                "changes": []
+            }
+
         # 8. Create version record
         version = DocumentVersion(
             document_id=document.id,
             version_number=version_number,
             original_filename=Path(file.filename).name,
             stored_filename=stored_filename,
-            file_path=str(file_path),
+            file_path=saved_file_path,
             file_hash=file_hash,
             status="pending_approval",
             extracted_text=extraction["full_text"],
-            change_report=json.dumps(change_report, ensure_ascii=False),
+            change_report=json.dumps(
+                change_report,
+                ensure_ascii=False
+            ),
             uploaded_by=current_user.email
         )
 
         db.add(version)
         db.commit()
+        db.refresh(version)
 
         return {
             "message": "Document uploaded successfully.",
@@ -191,12 +201,23 @@ async def upload_document(
 
     except HTTPException:
         db.rollback()
-        file_path.unlink(missing_ok=True)
+
+        if saved_file_path:
+            try:
+                delete_pdf(saved_file_path)
+            except Exception:
+                pass
+
         raise
 
     except PDFProcessingError as error:
         db.rollback()
-        file_path.unlink(missing_ok=True)
+
+        if saved_file_path:
+            try:
+                delete_pdf(saved_file_path)
+            except Exception:
+                pass
 
         raise HTTPException(
             status_code=422,
@@ -205,7 +226,12 @@ async def upload_document(
 
     except Exception as error:
         db.rollback()
-        file_path.unlink(missing_ok=True)
+
+        if saved_file_path:
+            try:
+                delete_pdf(saved_file_path)
+            except Exception:
+                pass
 
         raise HTTPException(
             status_code=500,
@@ -344,6 +370,7 @@ def get_document_versions(
         "total_versions": len(version_history),
         "versions": version_history
     }
+
 @router.get("/{document_id}/versions/{version_id}/preview")
 def preview_document_version(
     document_id: int,
@@ -362,34 +389,37 @@ def preview_document_version(
             detail="Document version not found."
         )
 
-    file_path = Path(version.file_path).resolve()
-    storage_path = STORAGE_DIR.resolve()
+    try:
+        pdf_content = read_pdf(version.file_path)
 
-    # Ensure the requested file is inside the uploads directory.
-    if not file_path.is_relative_to(storage_path):
-        raise HTTPException(
-            status_code=403,
-            detail="Access to this file is not permitted."
+        return Response(
+            content=pdf_content,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": (
+                    f'inline; filename="{version.original_filename}"'
+                )
+            }
         )
 
-    if not file_path.is_file():
+    except FileNotFoundError:
         raise HTTPException(
             status_code=404,
             detail="PDF file not found."
         )
 
-    if file_path.suffix.lower() != ".pdf":
+    except PermissionError:
         raise HTTPException(
-            status_code=415,
-            detail="This file is not a PDF."
+            status_code=403,
+            detail="Access to this file is not permitted."
         )
 
-    return FileResponse(
-        path=file_path,
-        media_type="application/pdf",
-        filename=version.original_filename,
-        content_disposition_type="inline"
-    )
+    except Exception as error:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to retrieve PDF: {str(error)}"
+        )
+
 
 @router.post("/versions/{version_id}/reject")
 def reject_document_version(

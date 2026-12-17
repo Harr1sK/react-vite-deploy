@@ -42,8 +42,8 @@ def split_into_pages(text: str):
 
 def chunk_text(
     text: str,
-    chunk_size: int = 500,
-    overlap: int = 80
+    chunk_size: int = 250,
+    overlap: int = 40
 ):
     """
     Divide document text into smaller chunks.

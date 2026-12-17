@@ -48,7 +48,7 @@ def index_approved_version(db: Session, version):
     # Store the new approved version first.
     stored_count = store_chunks(chunks, embeddings, metadata)
 
-    # Then remove older indexed versions.
+        # Then remove older indexed versions.
     delete_other_versions(
         document_id=version.document_id,
         keep_version_id=version.id

@@ -1,3 +1,4 @@
+
 import pymupdf
 from pathlib import Path
 
@@ -11,22 +12,26 @@ class PDFProcessingError(Exception):
     pass
 
 
-def extract_pdf_text(file_path: str):
-
-    path = Path(file_path)
-
-    # Check whether the file exists
-    if not path.exists():
-        raise PDFProcessingError(
-            f"PDF file not found: {file_path}"
-        )
+def extract_pdf_text(source):
 
     try:
+        # Support both local files and PDF bytes.
+        if isinstance(source, (bytes, bytearray)):
+            pdf = pymupdf.open(
+                stream=bytes(source),
+                filetype="pdf"
+            )
+        else:
+            path = Path(source)
 
-        # Open the PDF
-        pdf = pymupdf.open(str(path))
+            if not path.exists():
+                raise PDFProcessingError(
+                    f"PDF file not found: {source}"
+                )
 
-        # Check whether the PDF is encrypted
+            pdf = pymupdf.open(str(path))
+
+        # Check whether the PDF is encrypted.
         if pdf.is_encrypted:
             pdf.close()
 
@@ -37,7 +42,7 @@ def extract_pdf_text(file_path: str):
         pages = []
         full_text = []
 
-        # Extract text page by page
+        # Extract text page by page.
         for page_number, page in enumerate(pdf, start=1):
 
             text = page.get_text("text").strip()
@@ -55,12 +60,11 @@ def extract_pdf_text(file_path: str):
                 )
 
         page_count = len(pdf)
-
         pdf.close()
 
         combined_text = "\n\n".join(full_text)
 
-        # Detect empty or scanned PDFs
+        # Detect empty or scanned PDFs.
         if not combined_text.strip():
 
             return {
