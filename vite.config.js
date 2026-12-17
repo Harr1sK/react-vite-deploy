@@ -1,11 +1,16 @@
+
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
-import { resolve } from 'path'
 
 export default defineConfig({
-  root: resolve(import.meta.dirname, 'frontend'),
+  root: 'frontend',
   plugins: [react()],
+  publicDir: '../public',
   server: {
     port: 5173,
+  },
+  build: {
+    outDir: '../dist',
+    emptyOutDir: true,
   },
 })
